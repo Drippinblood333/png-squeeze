@@ -3,9 +3,10 @@
 //  - colour-type reduction (palette <=256 colours, grey, grey+alpha, RGB, RGBA)
 //  - palette images: two palette orders tried (first occurrence, luminance
 //    sorted); luminance order makes smooth gradients filter well
-//  - six filter layouts tried (adaptive by min sum |signed byte|, all-Paeth,
-//    all-Sub, all-Up, all-Average, all-None); each deflated with zlib level 9
-//    and the smallest kept; the winner is retried with Z_FILTERED
+//  - seven filter layouts tried (adaptive by min sum |signed byte|,
+//    adaptive by max zero-count, all-Paeth, all-Sub, all-Up, all-Average,
+//    all-None); each deflated with zlib level 9
+//    and the smallest kept; the two best layouts are retried with Z_FILTERED
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { inflateSync, deflateSync, constants as zlibConstants } from "node:zlib";
@@ -174,15 +175,25 @@ function decodePng(buf: Buffer): Decoded {
 }
 
 // ---------------------------------------------------------------- encode
+const LOG2T: Float64Array = ((): Float64Array => {
+  const t = new Float64Array(256);
+  for (let i = 0; i < 256; i++) t[i] = Math.log2(i + 1);
+  return t;
+})();
+
 function filterRow(
   cur: Buffer,
   prev: Buffer | null,
   bpp: number,
   f: Buffer[],
-): number[] {
-  // f[0..4] are stride-length scratch buffers; returns sum|signed| per filter.
+): { sumAbs: number[]; zeros: number[]; ent: number[] } {
+  // f[0..4] are stride-length scratch buffers.
+  // sumAbs: sum of |signed byte|; zeros: count of zero bytes;
+  // ent: sum of log2(|signed byte| + 1) — an entropy estimate.
   const stride = cur.length;
-  const scores = [0, 0, 0, 0, 0];
+  const sumAbs = [0, 0, 0, 0, 0];
+  const zeros = [0, 0, 0, 0, 0];
+  const ent = [0, 0, 0, 0, 0];
   for (let i = 0; i < stride; i++) {
     const a = i >= bpp ? cur[i - bpp] : 0;
     const b = prev ? prev[i] : 0;
@@ -198,21 +209,27 @@ function filterRow(
     f[2][i] = f2;
     f[3][i] = f3;
     f[4][i] = f4;
-    scores[0] += f0 > 127 ? 256 - f0 : f0;
-    scores[1] += f1 > 127 ? 256 - f1 : f1;
-    scores[2] += f2 > 127 ? 256 - f2 : f2;
-    scores[3] += f3 > 127 ? 256 - f3 : f3;
-    scores[4] += f4 > 127 ? 256 - f4 : f4;
+    const vals = [f0, f1, f2, f3, f4];
+    for (let k = 0; k < 5; k++) {
+      const x = vals[k];
+      if (x === 0) {
+        zeros[k]++;
+      } else {
+        const s = x > 127 ? 256 - x : x;
+        sumAbs[k] += s;
+        ent[k] += LOG2T[s];
+      }
+    }
   }
-  return scores;
+  return { sumAbs, zeros, ent };
 }
 
-// Build the six filter layouts for unfiltered rows `raw` (height*stride).
+// Build the seven filter layouts for unfiltered rows `raw` (height*stride).
 function filterLayouts(width: number, height: number, raw: Buffer, bpp: number): Buffer[] {
   const stride = width * bpp;
   const rowLen = stride + 1;
   const layouts: Buffer[] = [];
-  for (let k = 0; k < 6; k++) layouts.push(Buffer.alloc(height * rowLen));
+  for (let k = 0; k < 7; k++) layouts.push(Buffer.alloc(height * rowLen));
   const f: Buffer[] = [
     Buffer.alloc(stride),
     Buffer.alloc(stride),
@@ -223,37 +240,47 @@ function filterLayouts(width: number, height: number, raw: Buffer, bpp: number):
   let prev: Buffer | null = null;
   for (let y = 0; y < height; y++) {
     const cur = raw.subarray(y * stride, (y + 1) * stride);
-    const scores = filterRow(cur, prev, bpp, f);
+    const { sumAbs, zeros, ent } = filterRow(cur, prev, bpp, f);
     let best = 0;
-    for (let k = 1; k < 5; k++) if (scores[k] < scores[best]) best = k;
+    for (let k = 1; k < 5; k++) if (sumAbs[k] < sumAbs[best]) best = k;
+    // zero-count adaptive: maximise zeros, tie-break by entropy estimate
+    let bestZc = 0;
+    let bestZcScore = -zeros[0] * 1000 + ent[0];
+    for (let k = 1; k < 5; k++) {
+      const s = -zeros[k] * 1000 + ent[k];
+      if (s < bestZcScore) {
+        bestZcScore = s;
+        bestZc = k;
+      }
+    }
     const base = y * rowLen;
-    // layout order: 0 adaptive, 1 paeth, 2 sub, 3 up, 4 avg, 5 none
+    // layout order: 0 adaptive(sum-abs), 1 adaptive(zero-count), 2 paeth,
+    // 3 sub, 4 up, 5 avg, 6 none
     const put = (li: number, fi: number, ft: number): void => {
       layouts[li][base] = ft;
       f[fi].copy(layouts[li], base + 1);
     };
     put(0, best, best);
-    put(1, 4, 4);
-    put(2, 1, 1);
-    put(3, 2, 2);
-    put(4, 3, 3);
-    put(5, 0, 0);
+    put(1, bestZc, bestZc);
+    put(2, 4, 4);
+    put(3, 1, 1);
+    put(4, 2, 2);
+    put(5, 3, 3);
+    put(6, 0, 0);
     prev = Buffer.from(cur);
   }
   return layouts;
 }
 
-function deflateBest(layouts: Buffer[]): { data: Buffer; buf: Buffer } {
-  let bestData: Buffer | null = null;
-  let bestBuf: Buffer | null = null;
+function deflateBest(layouts: Buffer[]): { data: Buffer; buf: Buffer }[] {
+  // Returns the two smallest deflations (default strategy), best first.
+  const scored: { data: Buffer; buf: Buffer }[] = [];
   for (const buf of layouts) {
     const d = deflateSync(buf, { level: 9, memLevel: 9 });
-    if (bestData === null || d.length < bestData.length) {
-      bestData = d;
-      bestBuf = buf;
-    }
+    scored.push({ data: d, buf });
   }
-  return { data: bestData as Buffer, buf: bestBuf as Buffer };
+  scored.sort((a, b) => a.data.length - b.data.length);
+  return scored.slice(0, 2);
 }
 
 function luminanceSorted(palette: number[]): number[] {
@@ -325,17 +352,22 @@ function encodePng(width: number, height: number, rgba: Buffer): Buffer {
   // ---- build unfiltered target-format rows, try orders/layouts, keep best
   const stride = width * outBpp;
   let bestData: Buffer | null = null;
-  let bestBuf: Buffer | null = null;
+  let topBufs: { buf: Buffer; size: number }[] = [];
   let winPalette: number[] = palette;
 
   const tryRaw = (raw: Buffer, pal: number[]): void => {
     const layouts = filterLayouts(width, height, raw, outBpp);
-    const { data, buf } = deflateBest(layouts);
-    if (bestData === null || data.length < bestData.length) {
-      bestData = data;
-      bestBuf = buf;
+    const top = deflateBest(layouts);
+    if (bestData === null || top[0].data.length < bestData.length) {
+      bestData = top[0].data;
       winPalette = pal;
     }
+    // keep the two best layouts overall for the Z_FILTERED retry
+    for (const t of top) {
+      topBufs.push({ buf: t.buf, size: t.data.length });
+    }
+    topBufs.sort((a, b) => a.size - b.size);
+    topBufs = topBufs.slice(0, 2);
   };
 
   if (outType === 3) {
@@ -379,9 +411,9 @@ function encodePng(width: number, height: number, rgba: Buffer): Buffer {
     tryRaw(raw, palette);
   }
 
-  // retry the winning layout with Z_FILTERED
-  if (bestBuf !== null) {
-    const alt = deflateSync(bestBuf, {
+  // retry the two best layouts with Z_FILTERED
+  for (const t of topBufs) {
+    const alt = deflateSync(t.buf, {
       level: 9,
       memLevel: 9,
       strategy: zlibConstants.Z_FILTERED,
