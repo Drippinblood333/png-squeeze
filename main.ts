@@ -1,12 +1,14 @@
 // PNG screenshot squeezer: lossless, deterministic, stdlib only.
 // Reads 1280x720 RGBA PNGs, rewrites them smaller:
 //  - colour-type reduction (palette <=256 colours, grey, grey+alpha, RGB, RGBA)
-//  - per-row filter choice by minimum sum of |signed byte|
-//  - three filter layouts (adaptive / all-Paeth / all-Sub) each compressed
-//    with zlib level 9; the smallest wins.
+//  - palette images: two palette orders tried (first occurrence, luminance
+//    sorted); luminance order makes smooth gradients filter well
+//  - six filter layouts tried (adaptive by min sum |signed byte|, all-Paeth,
+//    all-Sub, all-Up, all-Average, all-None); each deflated with zlib level 9
+//    and the smallest kept; the winner is retried with Z_FILTERED
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { inflateSync, deflateSync } from "node:zlib";
+import { inflateSync, deflateSync, constants as zlibConstants } from "node:zlib";
 
 // ---------------------------------------------------------------- CRC32
 const CRC_TABLE: Uint32Array = ((): Uint32Array => {
@@ -205,6 +207,73 @@ function filterRow(
   return scores;
 }
 
+// Build the six filter layouts for unfiltered rows `raw` (height*stride).
+function filterLayouts(width: number, height: number, raw: Buffer, bpp: number): Buffer[] {
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const layouts: Buffer[] = [];
+  for (let k = 0; k < 6; k++) layouts.push(Buffer.alloc(height * rowLen));
+  const f: Buffer[] = [
+    Buffer.alloc(stride),
+    Buffer.alloc(stride),
+    Buffer.alloc(stride),
+    Buffer.alloc(stride),
+    Buffer.alloc(stride),
+  ];
+  let prev: Buffer | null = null;
+  for (let y = 0; y < height; y++) {
+    const cur = raw.subarray(y * stride, (y + 1) * stride);
+    const scores = filterRow(cur, prev, bpp, f);
+    let best = 0;
+    for (let k = 1; k < 5; k++) if (scores[k] < scores[best]) best = k;
+    const base = y * rowLen;
+    // layout order: 0 adaptive, 1 paeth, 2 sub, 3 up, 4 avg, 5 none
+    const put = (li: number, fi: number, ft: number): void => {
+      layouts[li][base] = ft;
+      f[fi].copy(layouts[li], base + 1);
+    };
+    put(0, best, best);
+    put(1, 4, 4);
+    put(2, 1, 1);
+    put(3, 2, 2);
+    put(4, 3, 3);
+    put(5, 0, 0);
+    prev = Buffer.from(cur);
+  }
+  return layouts;
+}
+
+function deflateBest(layouts: Buffer[]): { data: Buffer; buf: Buffer } {
+  let bestData: Buffer | null = null;
+  let bestBuf: Buffer | null = null;
+  for (const buf of layouts) {
+    const d = deflateSync(buf, { level: 9, memLevel: 9 });
+    if (bestData === null || d.length < bestData.length) {
+      bestData = d;
+      bestBuf = buf;
+    }
+  }
+  return { data: bestData as Buffer, buf: bestBuf as Buffer };
+}
+
+function luminanceSorted(palette: number[]): number[] {
+  return [...palette].sort((a, b) => {
+    const ra = (a >>> 24) & 0xff;
+    const ga = (a >>> 16) & 0xff;
+    const ba = (a >>> 8) & 0xff;
+    const rb = (b >>> 24) & 0xff;
+    const gb = (b >>> 16) & 0xff;
+    const bb = (b >>> 8) & 0xff;
+    const ya = 0.299 * ra + 0.587 * ga + 0.114 * ba;
+    const yb = 0.299 * rb + 0.587 * gb + 0.114 * bb;
+    if (ya !== yb) return ya - yb;
+    if (ra !== rb) return ra - rb;
+    if (ga !== gb) return ga - gb;
+    if (ba !== bb) return ba - bb;
+    return (a & 0xff) - (b & 0xff);
+  });
+}
+
 function encodePng(width: number, height: number, rgba: Buffer): Buffer {
   const npix = width * height;
   // ---- analyse colours
@@ -253,67 +322,72 @@ function encodePng(width: number, height: number, rgba: Buffer): Buffer {
     outBpp = 4;
   }
 
-  // ---- build unfiltered target-format rows
+  // ---- build unfiltered target-format rows, try orders/layouts, keep best
   const stride = width * outBpp;
-  const raw = Buffer.alloc(height * stride);
+  let bestData: Buffer | null = null;
+  let bestBuf: Buffer | null = null;
+  let winPalette: number[] = palette;
+
+  const tryRaw = (raw: Buffer, pal: number[]): void => {
+    const layouts = filterLayouts(width, height, raw, outBpp);
+    const { data, buf } = deflateBest(layouts);
+    if (bestData === null || data.length < bestData.length) {
+      bestData = data;
+      bestBuf = buf;
+      winPalette = pal;
+    }
+  };
+
   if (outType === 3) {
+    // order 1: first occurrence
+    const raw1 = Buffer.alloc(npix);
     for (let i = 0; i < npix; i++) {
       const o = i * 4;
       const key = ((rgba[o] << 24) | (rgba[o + 1] << 16) | (rgba[o + 2] << 8) | rgba[o + 3]) >>> 0;
-      raw[i] = indexOf.get(key) ?? 0;
+      raw1[i] = indexOf.get(key) ?? 0;
     }
-  } else if (outType === 0) {
-    for (let i = 0; i < npix; i++) raw[i] = rgba[i * 4];
-  } else if (outType === 4) {
+    tryRaw(raw1, palette);
+    // order 2: luminance sorted
+    const sorted = luminanceSorted(palette);
+    const idx2 = new Map<number, number>();
+    sorted.forEach((k, i) => idx2.set(k, i));
+    const raw2 = Buffer.alloc(npix);
     for (let i = 0; i < npix; i++) {
-      raw[i * 2] = rgba[i * 4];
-      raw[i * 2 + 1] = rgba[i * 4 + 3];
+      const o = i * 4;
+      const key = ((rgba[o] << 24) | (rgba[o + 1] << 16) | (rgba[o + 2] << 8) | rgba[o + 3]) >>> 0;
+      raw2[i] = idx2.get(key) ?? 0;
     }
-  } else if (outType === 2) {
-    for (let i = 0; i < npix; i++) {
-      raw[i * 3] = rgba[i * 4];
-      raw[i * 3 + 1] = rgba[i * 4 + 1];
-      raw[i * 3 + 2] = rgba[i * 4 + 2];
-    }
+    tryRaw(raw2, sorted);
   } else {
-    rgba.copy(raw);
+    const raw = Buffer.alloc(height * stride);
+    if (outType === 0) {
+      for (let i = 0; i < npix; i++) raw[i] = rgba[i * 4];
+    } else if (outType === 4) {
+      for (let i = 0; i < npix; i++) {
+        raw[i * 2] = rgba[i * 4];
+        raw[i * 2 + 1] = rgba[i * 4 + 3];
+      }
+    } else if (outType === 2) {
+      for (let i = 0; i < npix; i++) {
+        raw[i * 3] = rgba[i * 4];
+        raw[i * 3 + 1] = rgba[i * 4 + 1];
+        raw[i * 3 + 2] = rgba[i * 4 + 2];
+      }
+    } else {
+      rgba.copy(raw);
+    }
+    tryRaw(raw, palette);
   }
 
-  // ---- filter candidates: adaptive / all-Paeth / all-Sub
-  const rowLen = stride + 1;
-  const candAdaptive = Buffer.alloc(height * rowLen);
-  const candPaeth = Buffer.alloc(height * rowLen);
-  const candSub = Buffer.alloc(height * rowLen);
-  const f: Buffer[] = [
-    Buffer.alloc(stride),
-    Buffer.alloc(stride),
-    Buffer.alloc(stride),
-    Buffer.alloc(stride),
-    Buffer.alloc(stride),
-  ];
-  let prev: Buffer | null = null;
-  for (let y = 0; y < height; y++) {
-    const cur = raw.subarray(y * stride, (y + 1) * stride);
-    const scores = filterRow(cur, prev, outBpp, f);
-    let best = 0;
-    for (let k = 1; k < 5; k++) if (scores[k] < scores[best]) best = k;
-    const base = y * rowLen;
-    candAdaptive[base] = best;
-    f[best].copy(candAdaptive, base + 1);
-    candPaeth[base] = 4;
-    f[4].copy(candPaeth, base + 1);
-    candSub[base] = 1;
-    f[1].copy(candSub, base + 1);
-    prev = Buffer.from(cur);
+  // retry the winning layout with Z_FILTERED
+  if (bestBuf !== null) {
+    const alt = deflateSync(bestBuf, {
+      level: 9,
+      memLevel: 9,
+      strategy: zlibConstants.Z_FILTERED,
+    });
+    if (alt.length < (bestData as Buffer).length) bestData = alt;
   }
-
-  // ---- compress, smallest wins
-  const opts = { level: 9, memLevel: 9 };
-  let bestData = deflateSync(candAdaptive, opts);
-  const paethData = deflateSync(candPaeth, opts);
-  if (paethData.length < bestData.length) bestData = paethData;
-  const subData = deflateSync(candSub, opts);
-  if (subData.length < bestData.length) bestData = subData;
 
   // ---- assemble PNG
   const ihdr = Buffer.alloc(13);
@@ -326,9 +400,9 @@ function encodePng(width: number, height: number, rgba: Buffer): Buffer {
   ihdr[12] = 0; // interlace
   const parts: Buffer[] = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr)];
   if (outType === 3) {
-    const plte = Buffer.alloc(palette.length * 3);
-    for (let i = 0; i < palette.length; i++) {
-      const key = palette[i];
+    const plte = Buffer.alloc(winPalette.length * 3);
+    for (let i = 0; i < winPalette.length; i++) {
+      const key = winPalette[i];
       plte[i * 3] = (key >>> 24) & 0xff;
       plte[i * 3 + 1] = (key >>> 16) & 0xff;
       plte[i * 3 + 2] = (key >>> 8) & 0xff;
@@ -336,16 +410,16 @@ function encodePng(width: number, height: number, rgba: Buffer): Buffer {
     parts.push(chunk("PLTE", plte));
     // tRNS: alphas up to the last entry with alpha < 255
     let lastAlpha = -1;
-    for (let i = 0; i < palette.length; i++) {
-      if ((palette[i] & 0xff) !== 255) lastAlpha = i;
+    for (let i = 0; i < winPalette.length; i++) {
+      if ((winPalette[i] & 0xff) !== 255) lastAlpha = i;
     }
     if (lastAlpha >= 0) {
       const trns = Buffer.alloc(lastAlpha + 1);
-      for (let i = 0; i <= lastAlpha; i++) trns[i] = palette[i] & 0xff;
+      for (let i = 0; i <= lastAlpha; i++) trns[i] = winPalette[i] & 0xff;
       parts.push(chunk("tRNS", trns));
     }
   }
-  parts.push(chunk("IDAT", bestData));
+  parts.push(chunk("IDAT", bestData as Buffer));
   parts.push(chunk("IEND", Buffer.alloc(0)));
   return Buffer.concat(parts);
 }
